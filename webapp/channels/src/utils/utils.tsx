@@ -522,6 +522,9 @@ export function applyThemeStyles(theme: Theme) {
             'admin-sidebar-text-active-border': adminSidebar.activeBorder,
             'admin-sidebar-text-active-border-rgb': toRgbValues(adminSidebar.activeBorder),
 
+            // Lets the System Console draw native controls (checkboxes, radios, scrollbars) to match the theme
+            'admin-color-scheme': isDarkTheme(theme) ? 'dark' : 'light',
+
             // Legacy variables with baked in opacity, do not use!
             'sidebar-text-08': changeOpacity(theme.sidebarText, 0.08),
             'sidebar-text-16': changeOpacity(theme.sidebarText, 0.16),
