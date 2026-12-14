@@ -803,7 +803,7 @@ func (s *SqlAccessControlPolicyStore) SearchPolicies(rctx request.CTX, opts mode
 	query = query.Limit(limit)
 	query = query.OrderBy("Id ASC")
 
-	err := s.GetReplica().SelectBuilder(&p, query)
+	err := s.DBXFromContext(rctx.Context()).SelectBuilder(&p, query)
 	if err != nil {
 		return nil, 0, errors.Wrapf(err, "failed to find policies with opts={\"name\"=%q, \"resourceType\"=%q", opts.Term, opts.Type)
 	}
@@ -836,7 +836,7 @@ func (s *SqlAccessControlPolicyStore) SearchPolicies(rctx request.CTX, opts mode
 	}
 
 	var total int64
-	err = s.GetReplica().GetBuilder(&total, count)
+	err = s.DBXFromContext(rctx.Context()).GetBuilder(&total, count)
 	if err != nil {
 		return nil, 0, errors.Wrapf(err, "failed to count policies with opts={\"name\"=%q, \"resourceType\"=%q", opts.Term, opts.Type)
 	}
