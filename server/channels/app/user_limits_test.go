@@ -4,6 +4,7 @@
 package app
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/mattermost/mattermost/server/public/model"
@@ -32,54 +33,24 @@ func TestUpdateActiveWithUserLimits(t *testing.T) {
 			require.Equal(t, int64(0), updatedUser.DeleteAt)
 		})
 
-		t.Run("reactivation blocked at hard limit", func(t *testing.T) {
-			th := SetupWithStoreMock(t)
+		t.Run("reactivation never blocked by a user limit", func(t *testing.T) {
+			// The unlicensed user cap is patched out, so even far past the old
+			// 250-user cap the limit check lets reactivation through.
+			for _, count := range []int64{250, 5000, 6000} {
+				th := SetupWithStoreMock(t)
 
-			th.App.Srv().SetLicense(nil)
+				th.App.Srv().SetLicense(nil)
 
-			// Mock user count at hard limit
-			mockUserStore := storemocks.UserStore{}
-			mockUserStore.On("Count", mock.Anything).Return(int64(5000), nil) // At 5000 hard limit
-			mockStore := th.App.Srv().Store().(*storemocks.Store)
-			mockStore.On("User").Return(&mockUserStore)
+				mockUserStore := storemocks.UserStore{}
+				mockUserStore.On("Count", mock.Anything).Return(count, nil)
+				mockUserStore.On("AnalyticsGetSingleChannelGuestCount").Return(int64(0), nil)
+				mockStore := th.App.Srv().Store().(*storemocks.Store)
+				mockStore.On("User").Return(&mockUserStore)
 
-			user := &model.User{
-				Id:       model.NewId(),
-				Email:    "test@example.com",
-				Username: "testuser",
-				DeleteAt: model.GetMillis(),
+				atLimit, appErr := th.App.isAtUserLimit()
+				require.Nil(t, appErr)
+				require.False(t, atLimit, "active users: %d", count)
 			}
-
-			// Try to reactivate user (should fail)
-			updatedUser, appErr := th.App.UpdateActive(th.Context, user, true)
-			require.NotNil(t, appErr)
-			require.Nil(t, updatedUser)
-			require.Equal(t, "app.user.update_active.user_limit.exceeded", appErr.Id)
-		})
-
-		t.Run("reactivation blocked above hard limit", func(t *testing.T) {
-			th := SetupWithStoreMock(t)
-
-			th.App.Srv().SetLicense(nil)
-
-			// Mock user count to exceed hard limit
-			mockUserStore := storemocks.UserStore{}
-			mockUserStore.On("Count", mock.Anything).Return(int64(6000), nil) // Over 5000 hard limit
-			mockStore := th.App.Srv().Store().(*storemocks.Store)
-			mockStore.On("User").Return(&mockUserStore)
-
-			user := &model.User{
-				Id:       model.NewId(),
-				Email:    "test@example.com",
-				Username: "testuser",
-				DeleteAt: model.GetMillis(),
-			}
-
-			// Try to reactivate user (should fail)
-			updatedUser, appErr := th.App.UpdateActive(th.Context, user, true)
-			require.NotNil(t, appErr)
-			require.Nil(t, updatedUser)
-			require.Equal(t, "app.user.update_active.user_limit.exceeded", appErr.Id)
 		})
 	})
 
@@ -404,6 +375,41 @@ func TestCreateUserOrGuestSeatCountEnforcement(t *testing.T) {
 		require.Nil(t, appErr)
 		require.NotNil(t, createdUser)
 		require.Equal(t, "seat_test_user", createdUser.Username)
+	})
+
+	t.Run("no license - creates users past the old 250-user cap", func(t *testing.T) {
+		th := Setup(t).InitBasic(t)
+
+		th.App.Srv().SetLicense(nil)
+
+		// InitBasic creates 3 users; save more straight to the store (no
+		// password hashing) until 250 are active, the old hard limit.
+		for i := 3; i < 250; i++ {
+			_, err := th.App.Srv().Store().User().Save(th.Context, &model.User{
+				Email:    fmt.Sprintf("seat_cap_%d@example.com", i),
+				Username: fmt.Sprintf("seat_cap_%d", i),
+			})
+			require.NoError(t, err)
+		}
+
+		limits, appErr := th.App.GetServerLimits(true)
+		require.Nil(t, appErr)
+		require.GreaterOrEqual(t, limits.ActiveUserCount, int64(250))
+
+		// The 251st active user is created.
+		user := &model.User{
+			Email:         "seat_cap_251@example.com",
+			Username:      "seat_cap_251",
+			Password:      model.NewTestPassword(),
+			EmailVerified: true,
+		}
+		createdUser, appErr := th.App.createUserOrGuest(th.Context, user, false)
+		require.Nil(t, appErr)
+		require.NotNil(t, createdUser)
+
+		limits, appErr = th.App.GetServerLimits(true)
+		require.Nil(t, appErr)
+		require.Greater(t, limits.ActiveUserCount, int64(250))
 	})
 
 	t.Run("license without Users feature - no seat count enforcement", func(t *testing.T) {

@@ -9,9 +9,12 @@ import (
 	"github.com/mattermost/mattermost/server/public/model"
 )
 
+// KBMH: the unlicensed user limits are set to zero, so a server without a
+// licence has no user cap. Upstream sets 200 (banner) and 250 (hard limit);
+// GetServerLimits applies them only when maxUsersLimit > 0.
 const (
-	maxUsersLimit     = 200
-	maxUsersHardLimit = 250
+	maxUsersLimit     = 0
+	maxUsersHardLimit = 0
 )
 
 // GetServerLimits returns the server's seat/post-history limits. The license-derived
