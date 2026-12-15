@@ -1,0 +1,173 @@
+# Builds the patched server of one upstream release into an image on GHCR.
+# See README.md for the branch scheme and why the build number is never `dev`.
+name: Build image
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Upstream Mattermost version, e.g. 12.0.1 (builds branch kbmh/v<version>)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-image-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+  BRANCH: kbmh/v${{ inputs.version }}
+  IMAGE: ghcr.io/palmatech-ltd/mattermost
+  # The tests that pin the patched behaviour, and upstream's tests of the same code.
+  LIMIT_TESTS_APP: "^(TestGetServerLimits|TestIsAtUserLimit|TestExtraUsersBehavior|TestGetServerLimitsWithPostHistory|TestUpdateActiveWithUserLimits|TestCreateUserOrGuestSeatCountEnforcement)$"
+  LIMIT_TESTS_API4: "^TestGetServerLimits$"
+
+jobs:
+  check-branch:
+    name: Branch is the upstream tag plus one commit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate the version input
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must look like 12.0.1, got '$VERSION'"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 2
+          filter: blob:none
+      - name: Compare with upstream's tag
+        run: |
+          git fetch --no-tags --depth=1 --filter=blob:none https://github.com/mattermost/mattermost.git \
+            "refs/tags/v$VERSION:refs/tags/v$VERSION"
+          tag_commit="$(git rev-parse "v$VERSION^{commit}")"
+          parent="$(git rev-parse HEAD^)"
+          if [[ "$parent" != "$tag_commit" ]]; then
+            echo "::error::$BRANCH must be upstream v$VERSION ($tag_commit) plus exactly one commit; HEAD^ is $parent"
+            exit 1
+          fi
+          echo "Patch commit: $(git log -1 --format='%h %s' HEAD)"
+
+  test:
+    name: User-limit tests
+    needs: check-branch
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: mmuser
+          POSTGRES_PASSWORD: mostest_password
+          POSTGRES_DB: mattermost_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U mmuser"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_POSTGRESQL_DSN: "postgres://mmuser:mostest_password@localhost:5432/mattermost_test?sslmode=disable&connect_timeout=10"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BRANCH }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: Run the limit tests
+        working-directory: server
+        run: |
+          make setup-go-work
+          go test ./channels/app -count=1 -timeout 30m -run "$LIMIT_TESTS_APP"
+          go test ./channels/api4 -count=1 -timeout 30m -run "$LIMIT_TESTS_API4"
+
+  build:
+    name: Build and push the image
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      BUILD_NUMBER: ${{ inputs.version }}-kbmh.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BRANCH }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: webapp/package-lock.json
+
+      - name: Build the server (linux/amd64)
+        working-directory: server
+        run: |
+          [[ "$BUILD_NUMBER" != "dev" ]] || exit 1
+          make build-linux-amd64 BUILD_NUMBER="$BUILD_NUMBER"
+
+      - name: Check the binary has no source-available or enterprise code
+        working-directory: server
+        run: |
+          info="$(go version -m bin/mattermost)"
+          echo "$info" | grep -E -- '-(tags|ldflags)=' || true
+          if echo "$info" | grep -E -- '-tags=' | grep -qE 'sourceavailable|enterprise'; then
+            echo "::error::the server binary was built with a sourceavailable or enterprise tag"
+            exit 1
+          fi
+          echo "$info" | grep -q "model.BuildNumber=$BUILD_NUMBER" || { echo "::error::build number missing from ldflags"; exit 1; }
+          echo "$info" | grep -q "model.BuildEnterpriseReady=false" || { echo "::error::BuildEnterpriseReady is not false"; exit 1; }
+
+      - name: Build the web app
+        working-directory: server
+        run: make build-client
+
+      - name: Package
+        working-directory: server
+        run: |
+          make package-linux-amd64 BUILD_NUMBER="$BUILD_NUMBER"
+          ls -lh dist/*.tar.gz
+
+      - name: Build the image from upstream's Dockerfile
+        working-directory: server
+        run: |
+          package="$(ls dist/mattermost-team-linux-amd64.tar.gz)"
+          # Upstream's Dockerfile downloads its package by URL: serve ours from the runner.
+          python3 -m http.server 8999 --bind 127.0.0.1 --directory dist >/dev/null 2>&1 &
+          server_pid=$!
+          trap 'kill $server_pid' EXIT
+          sleep 1
+          docker build --network host \
+            --build-arg MM_PACKAGE="http://127.0.0.1:8999/$(basename "$package")" \
+            --label org.opencontainers.image.source="https://github.com/${{ github.repository }}" \
+            --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \
+            --label org.opencontainers.image.version="$BUILD_NUMBER" \
+            --label org.opencontainers.image.licenses="AGPL-3.0-only" \
+            -t "$IMAGE:$BUILD_NUMBER" -t "$IMAGE:$VERSION-kbmh" \
+            -f build/Dockerfile build
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push
+        run: |
+          docker push "$IMAGE:$BUILD_NUMBER"
+          docker push "$IMAGE:$VERSION-kbmh"
+          {
+            echo "### Image"
+            echo
+            echo "- \`$IMAGE:$BUILD_NUMBER\`"
+            echo "- \`$IMAGE:$VERSION-kbmh\` (moving)"
+            echo "- digest: \`$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$BUILD_NUMBER")\`"
+          } >> "$GITHUB_STEP_SUMMARY"
