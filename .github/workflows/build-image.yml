@@ -68,6 +68,11 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      # The api4 test server's cache provider connects to Redis on localhost.
+      redis:
+        image: redis:7.4.0
+        ports:
+          - 6379:6379
     env:
       TEST_DATABASE_POSTGRESQL_DSN: "postgres://mmuser:mostest_password@localhost:5432/mattermost_test?sslmode=disable&connect_timeout=10"
     steps:
