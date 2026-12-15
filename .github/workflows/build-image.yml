@@ -122,14 +122,16 @@ jobs:
       - name: Check the binary has no source-available or enterprise code
         working-directory: server
         run: |
-          info="$(go version -m bin/mattermost)"
-          echo "$info" | grep -E -- '-(tags|ldflags)=' || true
-          if echo "$info" | grep -E -- '-tags=' | grep -qE 'sourceavailable|enterprise'; then
+          tags="$(go version -m bin/mattermost | grep -E -- '-tags=' || true)"
+          echo "Build tags: ${tags:-none}"
+          if echo "$tags" | grep -qE 'sourceavailable|enterprise'; then
             echo "::error::the server binary was built with a sourceavailable or enterprise tag"
             exit 1
           fi
-          echo "$info" | grep -q "model.BuildNumber=$BUILD_NUMBER" || { echo "::error::build number missing from ldflags"; exit 1; }
-          echo "$info" | grep -q "model.BuildEnterpriseReady=false" || { echo "::error::BuildEnterpriseReady is not false"; exit 1; }
+          # -trimpath keeps -ldflags out of the build info, so look for the stamped value itself.
+          grep -qaF "$BUILD_NUMBER" bin/mattermost || { echo "::error::build number $BUILD_NUMBER not stamped into the binary"; exit 1; }
+          # The Makefile marks a build enterprise-ready only when the private enterprise repo sits beside it.
+          [[ ! -d ../../enterprise ]] || { echo "::error::an enterprise checkout is present"; exit 1; }
 
       - name: Build the web app
         working-directory: server
